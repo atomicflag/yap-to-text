@@ -212,7 +212,7 @@ def main(
     Add `--clipboard` to also copy transcriptions to the system clipboard.
     """
     level = logging.INFO - (10 * min(verbose, 2))
-    logging.getLogger().setLevel(level)
+    logging.basicConfig(level=level, format="%(message)s")
     config = load_config(Path(config_path))
 
     # Apply audio device settings from config (if configured)

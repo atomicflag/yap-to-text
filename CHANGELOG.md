@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] — 2026-10-18
+
+### Added
+
+- `torchao`, `accelerate`, and `soundfile` as explicit dependencies (the last two were previously pulled in transitively by `qwen-asr`)
+
+### Changed
+
+- Qwen3-ASR now runs through transformers natively (`AutoProcessor` + `AutoModelForMultimodalLM`) instead of the `qwen-asr` package, using the `Qwen/Qwen3-ASR-1.7B-hf` checkpoint
+- `transformers` 4.57 to >= 5.13, the first version with native `qwen3_asr` support
+- Weight quantization switched from bitsandbytes nf4 to torchao int4, with the `tile_packed_to_4d` packing format because the default one needs `mslk`, which is not available on Windows
+- `max_new_tokens` lowered from 256 to 128, which shrinks the KV cache and cuts worst-case generation time
+- Log output is plain messages — no level, timestamp, or module name prefix
+
+### Removed
+
+- `qwen-asr` dependency (and its transitive `qwen-omni-utils`)
+- `bitsandbytes` and `optimum-quanto` dependencies (no longer used)
+
 ## [0.3.2] — 2026-10-17
 
 ### Added

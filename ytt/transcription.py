@@ -9,14 +9,22 @@ from collections.abc import Callable
 
 import numpy as np
 import torch
-from qwen_asr import Qwen3ASRModel
-from transformers import BitsAndBytesConfig, GenerationConfig
-
-from .audio import SAMPLE_RATE
+from torchao.quantization import Int4WeightOnlyConfig
+from torchao.quantization.quantize_.workflows import Int4PackingFormat
+from transformers import (
+    AutoModelForMultimodalLM,
+    AutoProcessor,
+    TorchAoConfig,
+)
 
 logger = logging.getLogger(__name__)
 
 TRANSCRIPTION_INTERVAL: float = 1.0
+
+MODEL_ID: str = "Qwen/Qwen3-ASR-1.7B-hf"
+LANGUAGE: str = "English"
+MAX_NEW_TOKENS: int = 128
+PACKING_FORMAT: Int4PackingFormat = Int4PackingFormat.TILE_PACKED_TO_4D
 
 
 class TranscriptionBuffer:
@@ -130,8 +138,10 @@ class TranscriptionBuffer:
 class TranscriptionRunner:
     """Processes audio chunks through ASR, filters hallucinations, and updates the buffer.
 
-    Wraps Qwen3-ASR inference, applies hallucination and erase detection,
+    Wraps Qwen3-ASR inference through transformers, applies hallucination and erase detection,
     and fires callbacks for commit, intermediate update, and erase events.
+
+    The model runs with torchao int4 weight-only quantization and flash attention.
     """
 
     def __init__(
@@ -159,24 +169,15 @@ class TranscriptionRunner:
         """
         self.transcription_buffer = transcription_buffer
 
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
-            bnb_4bit_use_double_quant=True,
-        )
-        # Load ASR model (heavy — done once at construction)
-        self.transcriber = Qwen3ASRModel.from_pretrained(
-            "Qwen/Qwen3-ASR-1.7B",
+        # Load ASR model and processor (heavy — done once at construction)
+        self.processor = AutoProcessor.from_pretrained(MODEL_ID)
+        self.model = AutoModelForMultimodalLM.from_pretrained(
+            MODEL_ID,
             dtype=torch.bfloat16,
             device_map="cuda:0",
             attn_implementation="flash_attention_2",
-            max_inference_batch_size=1,
-            max_new_tokens=256,
-            quantization_config=bnb_config,
-            generation_config=GenerationConfig(
-                cache_implementation="quantized",
-                cache_config={"backend": "quanto", "nbits": 4},
+            quantization_config=TorchAoConfig(
+                quant_type=Int4WeightOnlyConfig(int4_packing_format=PACKING_FORMAT)
             ),
         )
 
@@ -206,6 +207,31 @@ class TranscriptionRunner:
             text = re.sub(escaped, replacement, text, flags=re.IGNORECASE)
         return text
 
+    def _transcribe(self, audio_array: np.ndarray) -> str:
+        """Run ASR inference on one chunk and return the transcription text.
+
+        Args:
+            audio_array: Audio data as a numpy array (mono, 16 kHz).
+
+        Returns:
+            Transcription text, without the language tag the model prefixes it with.
+
+        """
+        inputs = self.processor.apply_transcription_request(
+            audio=audio_array, language=LANGUAGE
+        )
+        inputs = inputs.to(self.model.device, self.model.dtype)
+
+        with torch.inference_mode():
+            output_ids = self.model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS)
+
+        generated_ids = output_ids[:, inputs["input_ids"].shape[1] :]
+        transcription: str = self.processor.decode(
+            generated_ids, return_format="transcription_only"
+        )[0]
+        torch.cuda.empty_cache()
+        return transcription.strip()
+
     def process_chunk(self, audio_array: np.ndarray) -> bool:
         """Process a single audio chunk through the ASR model.
 
@@ -214,12 +240,7 @@ class TranscriptionRunner:
 
         """
         try:
-            result = self.transcriber.transcribe(
-                audio=(audio_array, SAMPLE_RATE),
-                language="English",
-            )
-
-            new_text: str = result[0].text.strip()
+            new_text: str = self._transcribe(audio_array)
 
             # Apply user-defined replacements before any other processing
             new_text = self._apply_replacements(new_text)
