@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] — 2026-10-27
+
+### Added
+
+- Non-ASCII characters are stripped from every transcription before user replacements are applied, and leading punctuation and whitespace are removed with it, so `"<non-ascii>. Hello."` becomes `"Hello."`
+
+### Changed
+
+- ASR model switched from `Qwen/Qwen3-ASR-1.7B-hf` to the fine-tuned `rohansheth/tiro-qwen3-asr-1.7b-v2` checkpoint
+
 ## [0.3.3] — 2026-10-18
 
 ### Added

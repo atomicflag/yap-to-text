@@ -21,10 +21,34 @@ logger = logging.getLogger(__name__)
 
 TRANSCRIPTION_INTERVAL: float = 1.0
 
-MODEL_ID: str = "Qwen/Qwen3-ASR-1.7B-hf"
+MODEL_ID: str = "rohansheth/tiro-qwen3-asr-1.7b-v2"
 LANGUAGE: str = "English"
 MAX_NEW_TOKENS: int = 128
 PACKING_FORMAT: Int4PackingFormat = Int4PackingFormat.TILE_PACKED_TO_4D
+
+# Leading punctuation and whitespace are stripped from transcriptions. Quotes are
+# excluded, since text can legitimately begin with a quote.
+LEADING_CHARS_TO_STRIP: str = (
+    string.punctuation.replace('"', "").replace("'", "") + string.whitespace
+)
+
+
+def strip_non_ascii(text: str) -> str:
+    """Remove every non-ASCII character, then leading punctuation and whitespace.
+
+    Leading cleanup removes what is left behind by removed characters, so
+    `"<non-ascii>. Hello."` becomes `"Hello."`. Quotes at the start are kept, and
+    trailing punctuation is untouched.
+
+    Args:
+        text: Raw ASR transcription.
+
+    Returns:
+        ASCII-only text with leading punctuation and whitespace removed.
+
+    """
+    ascii_text: str = text.encode("ascii", "ignore").decode("ascii")
+    return ascii_text.lstrip(LEADING_CHARS_TO_STRIP)
 
 
 class TranscriptionBuffer:
@@ -240,9 +264,16 @@ class TranscriptionRunner:
 
         """
         try:
-            new_text: str = self._transcribe(audio_array)
+            raw_text: str = self._transcribe(audio_array)
+            new_text: str = strip_non_ascii(raw_text)
 
-            # Apply user-defined replacements before any other processing
+            if not new_text:
+                logger.debug(
+                    "Dropping transcription with no ASCII text left: %r", raw_text
+                )
+                return False
+
+            # Apply user-defined replacements after non-ASCII stripping
             new_text = self._apply_replacements(new_text)
 
             # Filter hallucinations
