@@ -1,6 +1,6 @@
 # Yap To Text
 
-Real-time captions for VRChat and Twitch, powered by Qwen3-ASR.
+Real-time captions for VRChat and Twitch, powered by Cohere Transcribe 2.
 
 Turn your voice into text displayed inside VRChat's chatbox, or send transcriptions to a Twitch channel — no typing required.
 

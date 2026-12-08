@@ -9,21 +9,16 @@ from collections.abc import Callable
 
 import numpy as np
 import torch
-from torchao.quantization import Int4WeightOnlyConfig
+from torchao.quantization import Int4WeightOnlyConfig, quantize_
 from torchao.quantization.quantize_.workflows import Int4PackingFormat
-from transformers import (
-    AutoModelForMultimodalLM,
-    AutoProcessor,
-    TorchAoConfig,
-)
+from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
 logger = logging.getLogger(__name__)
 
 TRANSCRIPTION_INTERVAL: float = 1.0
 
-MODEL_ID: str = "rohansheth/tiro-qwen3-asr-1.7b-v2"
-LANGUAGE: str = "English"
-MAX_NEW_TOKENS: int = 128
+MODEL_ID: str = "CohereLabs/cohere-transcribe-2.0"
+LANGUAGE: str = "en"
 PACKING_FORMAT: Int4PackingFormat = Int4PackingFormat.TILE_PACKED_TO_4D
 
 # Leading punctuation and whitespace are stripped from transcriptions. Quotes are
@@ -32,13 +27,28 @@ LEADING_CHARS_TO_STRIP: str = (
     string.punctuation.replace('"', "").replace("'", "") + string.whitespace
 )
 
+# Typographic characters normalized to ASCII equivalents before non-ASCII removal,
+# so punctuation like curly quotes survives instead of vanishing.
+TYPOGRAPHIC_REPLACEMENTS: dict[str, str] = {
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2026": "...",
+    "\u00a0": " ",
+}
+
 
 def strip_non_ascii(text: str) -> str:
-    """Remove every non-ASCII character, then leading punctuation and whitespace.
+    """Normalize typographic punctuation, drop non-ASCII characters, and strip leading punctuation.
 
-    Leading cleanup removes what is left behind by removed characters, so
-    `"<non-ascii>. Hello."` becomes `"Hello."`. Quotes at the start are kept, and
-    trailing punctuation is untouched.
+    Typographic forms (curly quotes, dashes, ellipsis, non-breaking space) are
+    replaced with ASCII equivalents first, so they survive. Other non-ASCII
+    characters are removed, and the leading cleanup removes what is left behind
+    by removed characters, so `"<non-ascii>. Hello."` becomes `"Hello."`. Quotes
+    at the start are kept, and trailing punctuation is untouched.
 
     Args:
         text: Raw ASR transcription.
@@ -47,8 +57,65 @@ def strip_non_ascii(text: str) -> str:
         ASCII-only text with leading punctuation and whitespace removed.
 
     """
+    for typographic, replacement in TYPOGRAPHIC_REPLACEMENTS.items():
+        text = text.replace(typographic, replacement)
     ascii_text: str = text.encode("ascii", "ignore").decode("ascii")
     return ascii_text.lstrip(LEADING_CHARS_TO_STRIP)
+
+
+# Quote characters tracked by normalize_quotes.
+QUOTE_CHARS: tuple[str, str] = ("'", '"')
+
+
+def normalize_quotes(text: str) -> str:
+    """Balance quotation marks and normalize them to double quotes.
+
+    The ASR model sometimes opens a quote and omits the closing one, and it tends
+    to use single quotes for quoted speech. This appends the missing closing
+    quote(s) and rewrites single-quote quotations as double quotes. Apostrophes
+    inside words are never touched: contractions (``don't``, ``it's``, ``He's``),
+    possessives (``women's``, ``boys'``), and decade forms (``90's``) are treated
+    as part of the word. A single quote nested inside an open double quote stays
+    single, so nesting like ``"He said 'hi'"`` is preserved.
+
+    Args:
+        text: ASCII transcription text.
+
+    Returns:
+        Text with balanced, double-quoted quotation marks.
+
+    """
+    result: list[str] = []
+    # Open quotes as (original character, character to emit).
+    open_quotes: list[tuple[str, str]] = []
+    for i, char in enumerate(text):
+        if char not in QUOTE_CHARS:
+            result.append(char)
+            continue
+        prev: str = text[i - 1] if i > 0 else ""
+        nxt: str = text[i + 1] if i + 1 < len(text) else ""
+        # An apostrophe between word characters is inside a word, not a quote.
+        if prev.isalnum() and nxt.isalnum():
+            result.append(char)
+            continue
+        # A quote matching the innermost open quote closes it.
+        if open_quotes and open_quotes[-1][0] == char:
+            result.append(open_quotes.pop()[1])
+            continue
+        # A quote followed by quoted content opens a quotation.
+        if nxt.isalnum():
+            # A single quote stays single only when nested inside a double quote.
+            nested = char == "'" and any(emitted == '"' for _, emitted in open_quotes)
+            emitted: str = "'" if nested else '"'
+            open_quotes.append((char, emitted))
+            result.append(emitted)
+            continue
+        # Any other quote is stray and kept as-is.
+        result.append(char)
+    # Close any still-open quotes.
+    for _, emitted in reversed(open_quotes):
+        result.append(emitted)
+    return "".join(result)
 
 
 class TranscriptionBuffer:
@@ -159,11 +226,22 @@ class TranscriptionBuffer:
         self.intermediate = ""
 
 
+def _is_quantizable(module: torch.nn.Module, fqn: str) -> bool:
+    """Check whether a module should get int4 weight-only quantization.
+
+    Linear layers are quantized, except inside the alignment head: the model keeps
+    that head in fp32, and torchao int4 packing requires bf16 weights. The head only
+    powers word timestamps, which transcription does not use.
+    """
+    return isinstance(module, torch.nn.Linear) and not fqn.startswith("alignment_head.")
+
+
 class TranscriptionRunner:
     """Processes audio chunks through ASR, filters hallucinations, and updates the buffer.
 
-    Wraps Qwen3-ASR inference through transformers, applies hallucination and erase detection,
-    and fires callbacks for commit, intermediate update, and erase events.
+    Wraps Cohere Transcribe 2 inference through transformers, applies hallucination
+    and erase detection, and fires callbacks for commit, intermediate update, and
+    erase events.
 
     The model runs with torchao int4 weight-only quantization and flash attention.
     """
@@ -195,14 +273,19 @@ class TranscriptionRunner:
 
         # Load ASR model and processor (heavy — done once at construction)
         self.processor = AutoProcessor.from_pretrained(MODEL_ID)
-        self.model = AutoModelForMultimodalLM.from_pretrained(
+        self.model = AutoModelForSpeechSeq2Seq.from_pretrained(
             MODEL_ID,
             dtype=torch.bfloat16,
             device_map="cuda:0",
             attn_implementation="flash_attention_2",
-            quantization_config=TorchAoConfig(
-                quant_type=Int4WeightOnlyConfig(int4_packing_format=PACKING_FORMAT)
-            ),
+        )
+        # Quantization runs after load rather than through TorchAoConfig: the model
+        # keeps its alignment head in fp32, which the load-time torchao integration
+        # cannot quantize. The filter above excludes it.
+        quantize_(
+            self.model,
+            Int4WeightOnlyConfig(int4_packing_format=PACKING_FORMAT),
+            filter_fn=_is_quantizable,
         )
 
         self.hallucinations: list[str] = hallucinations
@@ -234,11 +317,15 @@ class TranscriptionRunner:
     def _transcribe(self, audio_array: np.ndarray) -> str:
         """Run ASR inference on one chunk and return the transcription text.
 
+        The decoder needs the audio_chunk_index from the request because the
+        feature extractor auto-chunks audio longer than 35 seconds, which VAD
+        segments can exceed.
+
         Args:
             audio_array: Audio data as a numpy array (mono, 16 kHz).
 
         Returns:
-            Transcription text, without the language tag the model prefixes it with.
+            Transcription text for the chunk.
 
         """
         inputs = self.processor.apply_transcription_request(
@@ -247,11 +334,12 @@ class TranscriptionRunner:
         inputs = inputs.to(self.model.device, self.model.dtype)
 
         with torch.inference_mode():
-            output_ids = self.model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS)
+            output_ids = self.model.generate(**inputs)
 
-        generated_ids = output_ids[:, inputs["input_ids"].shape[1] :]
         transcription: str = self.processor.decode(
-            generated_ids, return_format="transcription_only"
+            output_ids,
+            skip_special_tokens=True,
+            audio_chunk_index=inputs["audio_chunk_index"],
         )[0]
         torch.cuda.empty_cache()
         return transcription.strip()
@@ -265,7 +353,8 @@ class TranscriptionRunner:
         """
         try:
             raw_text: str = self._transcribe(audio_array)
-            new_text: str = strip_non_ascii(raw_text)
+            logger.debug("Raw transcription: %r", raw_text)
+            new_text: str = normalize_quotes(strip_non_ascii(raw_text))
 
             if not new_text:
                 logger.debug(
