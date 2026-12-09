@@ -273,11 +273,16 @@ class TranscriptionRunner:
 
         # Load ASR model and processor (heavy — done once at construction)
         self.processor = AutoProcessor.from_pretrained(MODEL_ID)
+        # Hub kernels are disabled: the liger-kernels RMSNorm build requires triton,
+        # which has no Windows wheels, and its import failure aborts model loading.
+        # The kernels are optional optimizations; attention and quantization below
+        # provide the performance instead.
         self.model = AutoModelForSpeechSeq2Seq.from_pretrained(
             MODEL_ID,
             dtype=torch.bfloat16,
             device_map="cuda:0",
             attn_implementation="flash_attention_2",
+            use_kernels=False,
         )
         # Quantization runs after load rather than through TorchAoConfig: the model
         # keeps its alignment head in fp32, which the load-time torchao integration
