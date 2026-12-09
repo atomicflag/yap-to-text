@@ -69,7 +69,11 @@ class TwitchChatClient:
                 twitch,
                 [AuthScope.CHAT_READ, AuthScope.CHAT_EDIT],
             )
-            self._refresh_token, new_refresh_token = await auth.authenticate()
+            # authenticate() has no return annotation and can return None when a
+            # callback is set; no callback is passed here, so it returns the tokens.
+            self._refresh_token, new_refresh_token = (  # type: ignore[not-iterable]
+                await auth.authenticate()
+            )
             # Save obtained refresh token to config for future runs
             config = load_config(self._config_path)
             if config.twitch is None:
